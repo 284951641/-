@@ -1,0 +1,5 @@
+{
+  "name": "AppPackager AI",
+  "description": "智能工具，利用 Gemini 3 Pro 将 React 源码 ZIP 转换为可部署的桌面 (.exe) 和移动端项目结构。",
+  "requestFramePermissions": []
+}
