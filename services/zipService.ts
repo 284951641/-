@@ -67,7 +67,7 @@ export const buildFileTree = (paths: string[]): FileNode[] => {
 export const createDeployableZip = async (
   originalProject: ProcessedProject,
   newFiles: Record<string, string>,
-  platform: 'WINDOWS' | 'MOBILE'
+  platform: 'WINDOWS' | 'MOBILE' | 'WEB'
 ): Promise<Blob> => {
   const zip = new JSZip();
 

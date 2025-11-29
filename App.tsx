@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
-import { Upload, Package, Monitor, Smartphone, Download, FileCode, Loader2, AlertCircle } from 'lucide-react';
+import { Upload, Package, Monitor, Smartphone, Download, FileCode, Loader2, AlertCircle, Cloud, Server } from 'lucide-react';
 import { extractZip, buildFileTree, createDeployableZip } from './services/zipService';
-import { analyzeProjectAndGenerateConfig, generateMobileConfig } from './services/geminiService';
+import { analyzeProjectAndGenerateConfig, generateMobileConfig, generateWebServerConfig } from './services/geminiService';
 import { ProcessedProject, FileNode, AppPlatform } from './types';
 import { FileTree } from './components/FileTree';
 import { CodeEditor } from './components/CodeEditor';
@@ -245,7 +245,11 @@ electron_builder_binaries_mirror=https://npmmirror.com/mirrors/electron-builder-
       
       const newFiles: Record<string, string> = {};
       newFiles['capacitor.config.json'] = capacitorConfig;
+
+      const originalPackageJson = JSON.parse(packageJsonContent);
+      const safeName = (originalPackageJson.name || "app").replace(/[^a-zA-Z0-9]/g, "");
       
+      // Mac/Linux Script
        newFiles['BUILD_MOBILE.sh'] = `
 #!/bin/bash
 echo "正在配置 Capacitor 环境..."
@@ -257,14 +261,153 @@ echo "添加 Android 平台..."
 npx cap add android
 echo "正在同步..."
 npx cap sync
-echo "完成！请使用以下命令打开 Android Studio: npx cap open android"
+echo "完成！如果环境支持，已准备好编译。否则请使用: npx cap open android"
       `;
+
+      // Windows Batch Script for APK
+      const batLines = [
+        "@echo off",
+        "chcp 65001 >nul",
+        "setlocal",
+        "set CI=true", // Suppress CI interactive prompts
+        "echo ==========================================",
+        "echo    AppPackager AI - Android APK Builder",
+        "echo ==========================================",
+        "echo.",
+        "echo [INFO] 此脚本将尝试直接编译 APK 安装包。",
+        "echo [REQ]  需要安装: Java (JDK) 和 Android SDK (推荐通过 Android Studio 安装)。",
+        "echo.",
+        "echo [1/5] 安装依赖...",
+        "call npm install --registry=https://registry.npmmirror.com",
+        "call npm install @capacitor/core @capacitor/cli @capacitor/android",
+        "",
+        "echo [2/5] 检查 Capacitor 配置...",
+        // CRITICAL FIX: Skip interactive init if config exists (which we provide in zip)
+        "if not exist capacitor.config.json (",
+        `    echo 正在初始化配置...`,
+        `    echo n | call npx cap init "${project.originalZipName}" "com.example.${safeName}" --web-dir dist`,
+        ") else (",
+        "    echo capacitor.config.json 已存在，跳过初始化 (使用 AppPackager AI 生成的配置)。",
+        ")",
+        "",
+        "echo [3/5] 构建 Web 资源...",
+        "call npm run build",
+        "",
+        "echo [4/5] 同步 Android 项目...",
+        "call npx cap add android",
+        "call npx cap sync",
+        "",
+        "echo [5/5] 正在编译 APK (使用 Gradle)...",
+        "cd android",
+        "if exist gradlew.bat (",
+        "    call gradlew.bat assembleDebug",
+        ") else (",
+        "    echo [WARN] 未找到 Gradle wrapper，跳过自动编译。",
+        ")",
+        "cd ..",
+        "",
+        "if exist \"android\\app\\build\\outputs\\apk\\debug\\app-debug.apk\" (",
+        "    echo.",
+        "    echo *******************************************************",
+        "    echo    成功! APK 已生成!",
+        "    echo *******************************************************",
+        `    copy "android\\app\\build\\outputs\\apk\\debug\\app-debug.apk" "${safeName}-debug.apk"`,
+        `    echo 文件已保存为: ${safeName}-debug.apk`,
+        "    echo 请将此文件发送到手机进行安装。",
+        "    echo.",
+        ") else (",
+        "    echo.",
+        "    echo [提示] 自动编译未完成 (可能是缺少 Java/SDK 环境)。",
+        "    echo 正在为您打开 Android Studio 进行手动编译...",
+        "    call npx cap open android",
+        ")",
+        "pause"
+      ];
+      
+      newFiles['BUILD_APK.bat'] = batLines.join("\r\n");
 
       const blob = await createDeployableZip(project, newFiles, 'MOBILE');
       saveBlob(blob, `${project.originalZipName}-MOBILE-READY.zip`);
     } catch(e) {
         console.error(e);
         alert("移动端转换失败");
+    } finally {
+        setIsProcessing(false);
+        setConversionStatus("");
+    }
+  };
+
+  const handleConvertToWeb = async () => {
+    if (!project) return;
+    const packageJsonPath = Object.keys(project.files).find(k => k.endsWith('package.json'));
+    if (!packageJsonPath) {
+       alert("需要 package.json");
+       return;
+    }
+
+    // Find Vite Config for robust config generation
+    const viteConfigPath = Object.keys(project.files).find(k => k.match(/vite\.config\.(js|ts)$/));
+    const viteConfigContent = viteConfigPath ? project.files[viteConfigPath] : "";
+
+    setIsProcessing(true);
+    setConversionStatus("正在请求 Gemini 生成服务器配置 (Docker/Nginx)...");
+
+    try {
+        const packageJsonContent = project.files[packageJsonPath];
+        const { dockerfile, nginxConf } = await generateWebServerConfig(packageJsonContent, viteConfigContent);
+
+        const newFiles: Record<string, string> = {};
+        newFiles['Dockerfile'] = dockerfile;
+        newFiles['nginx.conf'] = nginxConf;
+        
+        // Add docker-compose for easy local testing
+        newFiles['docker-compose.yml'] = `
+version: '3'
+services:
+  web:
+    build: .
+    ports:
+      - "80:80"
+    restart: always
+`;
+        
+        // Standard Build Script for static hosting (Netlify/Vercel/FTP)
+        const staticBuildLines = [
+            "@echo off",
+            "echo [1/2] Installing Dependencies...",
+            "call npm install --registry=https://registry.npmmirror.com",
+            "echo.",
+            "echo [2/2] Building for Production...",
+            "call npm run build",
+            "echo.",
+            "echo SUCCESS! The 'dist' folder contains your website.",
+            "echo You can now upload the 'dist' folder to any web server, Netlify, or Vercel.",
+            "pause"
+        ];
+        newFiles['BUILD_STATIC.bat'] = staticBuildLines.join("\r\n");
+
+        // Docker Build Script
+        const dockerBuildLines = [
+            "@echo off",
+            "echo [1/2] Building Docker Image...",
+            "docker build -t my-react-app .",
+            "echo.",
+            "echo [2/2] Running Container on Port 80...",
+            "echo Open http://localhost in your browser.",
+            "docker run -d -p 80:80 my-react-app",
+            "pause"
+        ];
+        newFiles['BUILD_DOCKER.bat'] = dockerBuildLines.join("\r\n");
+
+        // .dockerignore
+        newFiles['.dockerignore'] = "node_modules\ndist\n.git";
+
+        const blob = await createDeployableZip(project, newFiles, 'WEB');
+        saveBlob(blob, `${project.originalZipName}-WEB-SERVER-READY.zip`);
+
+    } catch (e) {
+        console.error(e);
+        alert("Web 配置生成失败");
     } finally {
         setIsProcessing(false);
         setConversionStatus("");
@@ -390,80 +533,101 @@ echo "完成！请使用以下命令打开 Android Studio: npx cap open android"
                     <div className="flex items-center justify-center h-full text-gray-500">请选择一个文件</div>
                 )
             ) : (
-                <div className="p-8 max-w-4xl mx-auto h-full overflow-y-auto">
+                <div className="p-8 max-w-5xl mx-auto h-full overflow-y-auto">
                     <div className="mb-8">
                         <h2 className="text-2xl font-bold mb-2">部署您的应用</h2>
                         <p className="text-gray-400">
-                            由于浏览器无法直接编译二进制文件，AppPackager AI 使用 Gemini 自动将所需的构建配置注入到您的项目中。
-                            下载“准备就绪”的 ZIP 包，解压后，运行我们为您准备的脚本即可生成最终应用。
+                            选择您的目标平台。AppPackager AI 会利用 Gemini 3 Pro 自动分析项目结构，生成对应的构建脚本、Docker 配置或 Electron 外壳。
                         </p>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                         {/* Windows Card */}
-                        <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 hover:border-blue-500/50 transition-all group relative overflow-hidden">
+                        <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 hover:border-blue-500/50 transition-all group relative overflow-hidden flex flex-col">
                             <div className="absolute top-0 right-0 p-4 opacity-10 group-hover:opacity-20 transition-opacity">
-                                <Monitor size={120} />
+                                <Monitor size={100} />
                             </div>
-                            <div className="relative z-10">
+                            <div className="relative z-10 flex-1">
                                 <div className="w-12 h-12 bg-blue-900/30 rounded-lg flex items-center justify-center mb-4 text-blue-400">
                                     <Monitor size={24} />
                                 </div>
                                 <h3 className="text-xl font-semibold mb-2">Windows 桌面版 (.exe)</h3>
                                 <ul className="text-sm text-gray-400 space-y-2 mb-6">
-                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-blue-500 rounded-full mr-2"></span>同时生成<b>安装版</b>和<b>免安装便携版</b></li>
-                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-blue-500 rounded-full mr-2"></span>注入 Electron 中间件</li>
-                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-blue-500 rounded-full mr-2"></span>包含一键构建脚本 (.bat)</li>
+                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-blue-500 rounded-full mr-2"></span>生成<b>安装版</b>和<b>免安装版</b></li>
+                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-blue-500 rounded-full mr-2"></span>自动配置 Electron</li>
                                 </ul>
-                                <button 
-                                    onClick={handleConvertToExe}
-                                    disabled={isProcessing}
-                                    className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg font-medium transition-colors flex items-center justify-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                                >
-                                    <Download size={18} />
-                                    <span>下载 Windows 构建包</span>
-                                </button>
                             </div>
+                            <button 
+                                onClick={handleConvertToExe}
+                                disabled={isProcessing}
+                                className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg font-medium transition-colors flex items-center justify-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed mt-auto"
+                            >
+                                <Download size={18} />
+                                <span>下载构建包</span>
+                            </button>
                         </div>
 
                         {/* Mobile Card */}
-                        <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 hover:border-purple-500/50 transition-all group relative overflow-hidden">
+                        <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 hover:border-purple-500/50 transition-all group relative overflow-hidden flex flex-col">
                             <div className="absolute top-0 right-0 p-4 opacity-10 group-hover:opacity-20 transition-opacity">
-                                <Smartphone size={120} />
+                                <Smartphone size={100} />
                             </div>
-                            <div className="relative z-10">
+                            <div className="relative z-10 flex-1">
                                 <div className="w-12 h-12 bg-purple-900/30 rounded-lg flex items-center justify-center mb-4 text-purple-400">
                                     <Smartphone size={24} />
                                 </div>
-                                <h3 className="text-xl font-semibold mb-2">移动端 (Android/iOS)</h3>
+                                <h3 className="text-xl font-semibold mb-2">移动端 (APK)</h3>
                                 <ul className="text-sm text-gray-400 space-y-2 mb-6">
-                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-purple-500 rounded-full mr-2"></span>注入 Capacitor 桥接</li>
-                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-purple-500 rounded-full mr-2"></span>配置 Android/iOS 目标</li>
-                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-purple-500 rounded-full mr-2"></span>为应用商店发布做准备</li>
+                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-purple-500 rounded-full mr-2"></span>提供 APK 编译脚本</li>
+                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-purple-500 rounded-full mr-2"></span>自动配置 Capacitor</li>
                                 </ul>
-                                <button 
-                                    onClick={handleConvertToMobile}
-                                    disabled={isProcessing}
-                                    className="w-full py-2.5 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-medium transition-colors flex items-center justify-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                                >
-                                    <Download size={18} />
-                                    <span>下载移动端构建包</span>
-                                </button>
                             </div>
+                            <button 
+                                onClick={handleConvertToMobile}
+                                disabled={isProcessing}
+                                className="w-full py-2.5 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-medium transition-colors flex items-center justify-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed mt-auto"
+                            >
+                                <Download size={18} />
+                                <span>下载构建包</span>
+                            </button>
+                        </div>
+
+                        {/* Web / Server Card */}
+                        <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 hover:border-teal-500/50 transition-all group relative overflow-hidden flex flex-col">
+                            <div className="absolute top-0 right-0 p-4 opacity-10 group-hover:opacity-20 transition-opacity">
+                                <Cloud size={100} />
+                            </div>
+                            <div className="relative z-10 flex-1">
+                                <div className="w-12 h-12 bg-teal-900/30 rounded-lg flex items-center justify-center mb-4 text-teal-400">
+                                    <Server size={24} />
+                                </div>
+                                <h3 className="text-xl font-semibold mb-2">Web 服务器部署</h3>
+                                <ul className="text-sm text-gray-400 space-y-2 mb-6">
+                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-teal-500 rounded-full mr-2"></span>生成 <b>Dockerfile</b> & <b>Nginx</b> 配置</li>
+                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-teal-500 rounded-full mr-2"></span>包含静态网站构建脚本</li>
+                                    <li className="flex items-center"><span className="w-1.5 h-1.5 bg-teal-500 rounded-full mr-2"></span>支持 Docker 一键运行</li>
+                                </ul>
+                            </div>
+                            <button 
+                                onClick={handleConvertToWeb}
+                                disabled={isProcessing}
+                                className="w-full py-2.5 bg-teal-700 hover:bg-teal-600 text-white rounded-lg font-medium transition-colors flex items-center justify-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed mt-auto"
+                            >
+                                <Download size={18} />
+                                <span>下载服务器部署包</span>
+                            </button>
                         </div>
                     </div>
 
                     <div className="mt-8 p-4 bg-yellow-900/20 border border-yellow-900/50 rounded-lg flex items-start space-x-3">
                         <AlertCircle className="text-yellow-500 shrink-0 mt-0.5" size={20} />
                         <div className="text-sm text-yellow-200/80">
-                            <strong>注意：</strong> 下载转换后的 ZIP 并解压后，您需要运行其中包含的脚本。
-                            您的电脑上必须安装 <a href="https://nodejs.org/" target="_blank" rel="noreferrer" className="underline hover:text-yellow-100">Node.js</a> 才能执行最终的编译步骤。
+                            <strong>使用说明：</strong> 下载 ZIP 解压后，请运行文件夹内对应的 BAT 脚本 (Windows) 或按照 README 操作。
                             <br/><br/>
-                            <span className="text-yellow-100 font-semibold">Windows 用户重要提示：</span> 
-                            <ul className="list-disc list-inside ml-1 mt-1 space-y-1">
-                                <li>脚本将自动请求<strong>管理员权限</strong>，这是为了解决 electron-builder 在 Windows 上解压工具时遇到的符号链接(Symbolic Link)错误。</li>
-                                <li>已自动配置国内镜像源(npmmirror)，解决网络卡顿。</li>
-                            </ul>
+                            <span className="text-yellow-100 font-semibold">Web 部署：</span> 
+                            提供两种方式：
+                            1. 运行 <code className="bg-black/30 px-1 rounded text-yellow-100">BUILD_STATIC.bat</code> 生成 dist 文件夹，直接上传到 Nginx/Vercel/宝塔面板。
+                            2. 运行 <code className="bg-black/30 px-1 rounded text-yellow-100">BUILD_DOCKER.bat</code> 构建 Docker 镜像并运行 (需安装 Docker)。
                         </div>
                     </div>
                 </div>

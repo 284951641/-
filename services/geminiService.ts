@@ -164,3 +164,46 @@ export const generateMobileConfig = async (packageJson: string): Promise<string>
 
     return response.text || "{}";
 }
+
+export const generateWebServerConfig = async (packageJson: string, viteConfig: string): Promise<{dockerfile: string, nginxConf: string}> => {
+  const modelId = "gemini-3-pro-preview";
+  const prompt = `
+    我有一个 React (Vite) 项目。
+    Package.json: ${packageJson}
+    
+    我需要将其部署到 Linux Web 服务器上。请生成两个配置文件：
+    1. 'Dockerfile': 使用多阶段构建 (Multi-stage build)。
+       - 第一阶段使用 node:lts-alpine 进行 'npm install' 和 'npm run build'。
+       - 第二阶段使用 nginx:alpine，将构建产物复制到 nginx 目录。
+    2. 'nginx.conf': 
+       - 监听 80 端口。
+       - 关键：配置 'try_files $uri $uri/ /index.html' 以支持 React Router (SPA 模式)，防止刷新 404。
+  `;
+
+  try {
+    const response = await ai.models.generateContent({
+      model: modelId,
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            dockerfile: { type: Type.STRING, description: "完整的 Dockerfile 内容" },
+            nginxConf: { type: Type.STRING, description: "完整的 nginx.conf 内容" }
+          },
+          required: ["dockerfile", "nginxConf"]
+        }
+      }
+    });
+
+    const data = JSON.parse(response.text || "{}");
+    return {
+      dockerfile: data.dockerfile || "# Error generating Dockerfile",
+      nginxConf: data.nginxConf || "# Error generating Nginx config"
+    };
+  } catch (e) {
+    console.error("Web config generation failed", e);
+    return { dockerfile: "", nginxConf: "" };
+  }
+};
